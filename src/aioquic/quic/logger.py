@@ -58,7 +58,7 @@ class QuicLoggerTrace:
             "frame_type": "ack",
         }
     
-    def encode_path_ack_frame(self, ranges: RangeSet, delay: float, path_id: int, cid: bytes) -> Dict:
+    def encode_path_ack_frame(self, ranges: RangeSet, delay: float, path_id: int, cid: bytes) -> dict:
         return {
             "path_id": path_id,
             "ack_delay": str(self.encode_time(delay)),
@@ -169,7 +169,7 @@ class QuicLoggerTrace:
         retire_prior_to: int,
         sequence_number: int,
         stateless_reset_token: bytes,
-    ) -> Dict:
+    ) -> dict:
         return {
             "path_id": path_id,
             "connection_id": hexdump(connection_id),
@@ -206,6 +206,27 @@ class QuicLoggerTrace:
             "frame_type": "path_retire_connection_id",
             "path_id": path_id,
             "sequence_number": sequence_number,
+        }
+
+    def encode_max_path_id_frame(self, max_path_id: int) -> dict:
+        return {
+            "frame_type": "max_path_id",
+            "maximum_path_id": max_path_id,
+        }
+
+    def encode_paths_blocked_frame(self, maximum_path_id: int) -> dict:
+        return {
+            "frame_type": "paths_blocked",
+            "maximum_path_id": maximum_path_id,
+        }
+
+    def encode_path_cids_blocked_frame(
+        self, path_id: int, next_sequence_number: int
+    ) -> dict:
+        return {
+            "frame_type": "path_cids_blocked",
+            "path_id": path_id,
+            "next_sequence_number": next_sequence_number,
         }
 
     def encode_stream_data_blocked_frame(self, limit: int, stream_id: int) -> dict:
