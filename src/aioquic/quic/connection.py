@@ -1046,6 +1046,7 @@ class QuicConnection:
                             "scid": dump_cid(header.source_cid),
                         },
                         "raw": {"length": header.packet_length},
+                        "path_id": network_path.path_id,
                     },
                 )
 
@@ -1474,6 +1475,7 @@ class QuicConnection:
             peer_completed_address_validation=not self._is_client,
             quic_logger=self._quic_logger,
             send_probe=self._send_probe,
+            path_id=path_id,
             logger=self._logger,
         )
         network_path = QuicNetworkPath(
@@ -3205,6 +3207,7 @@ class QuicConnection:
                             "dcid": dump_cid(header.destination_cid),
                         },
                         "raw": {"length": header.packet_length},
+                        "path_id": path_id,
                     },
                 )
 
@@ -3259,6 +3262,7 @@ class QuicConnection:
                             "dcid": dump_cid(header.destination_cid),
                         },
                         "raw": {"length": header.packet_length},
+                        "path_id": 0,
                     },
                 )
 

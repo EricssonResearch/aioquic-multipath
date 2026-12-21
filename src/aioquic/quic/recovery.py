@@ -92,12 +92,14 @@ class QuicPacketRecovery:
         max_datagram_size: int,
         peer_completed_address_validation: bool,
         send_probe: Callable[[], None],
+        path_id: int = -1,
         logger: Optional[logging.LoggerAdapter] = None,
         quic_logger: Optional[QuicLoggerTrace] = None,
     ) -> None:
         self.max_ack_delay = max_ack_delay
         self.peer_completed_address_validation = peer_completed_address_validation
         self.spaces: list[QuicPacketSpace] = []
+        self.path_id = path_id
 
         # callbacks
         self._logger = logger
@@ -336,6 +338,7 @@ class QuicPacketRecovery:
 
     def _log_metrics_updated(self, log_rtt=False) -> None:
         data: dict[str, Any] = self._cc.get_log_data()
+        data["path_id"] = self.path_id
 
         if log_rtt:
             data.update(
