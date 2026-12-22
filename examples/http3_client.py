@@ -137,22 +137,29 @@ class HttpClient(QuicConnectionProtocol):
         else:
             self._http = H3Connection(self._quic)
 
-    async def get(self, url: str, headers: Optional[dict] = None) -> Deque[H3Event]:
+    async def get(
+        self, url: str, headers: Optional[dict] = None, path_id: Optional[int] = None
+    ) -> Deque[H3Event]:
         """
-        Perform a GET request.
+        Perform a GET request on the given path.
         """
         return await self._request(
-            HttpRequest(method="GET", url=URL(url), headers=headers)
+            HttpRequest(method="GET", url=URL(url), headers=headers), path_id
         )
 
     async def post(
-        self, url: str, data: bytes, headers: Optional[dict] = None
+        self,
+        url: str,
+        data: bytes,
+        headers: Optional[dict] = None,
+        path_id: Optional[int] = None,
     ) -> Deque[H3Event]:
         """
-        Perform a POST request.
+        Perform a POST request on the given path.
         """
         return await self._request(
-            HttpRequest(method="POST", url=URL(url), content=data, headers=headers)
+            HttpRequest(method="POST", url=URL(url), content=data, headers=headers),
+            path_id,
         )
 
     async def websocket(
@@ -223,8 +230,14 @@ class HttpClient(QuicConnectionProtocol):
             for http_event in self._http.handle_event(event):
                 self.http_event_received(http_event)
 
-    async def _request(self, request: HttpRequest) -> Deque[H3Event]:
+    async def _request(
+        self, request: HttpRequest, path_id: Optional[int] = None
+    ) -> Deque[H3Event]:
         stream_id = self._quic.get_next_available_stream_id()
+        if path_id is not None and not self._quic.set_stream_path(stream_id, path_id):
+            logger.warning(
+                "Path %d is not active, request is sent on the default path", path_id
+            )
         self._http.send_headers(
             stream_id=stream_id,
             headers=[
@@ -256,6 +269,7 @@ async def perform_http_request(
     data: Optional[str],
     include: bool,
     output_dir: Optional[str],
+    path_id: Optional[int] = None,
 ) -> None:
     # perform request
     start = time.time()
@@ -268,10 +282,11 @@ async def perform_http_request(
                 "content-length": str(len(data_bytes)),
                 "content-type": "application/x-www-form-urlencoded",
             },
+            path_id=path_id,
         )
         method = "POST"
     else:
-        http_events = await client.get(url)
+        http_events = await client.get(url, path_id=path_id)
         method = "GET"
     elapsed = time.time() - start
 
@@ -362,6 +377,7 @@ async def main(
     key_update: bool,
     zero_rtt: bool,
     additional_paths: Optional[list[tuple[Optional[str], str, int]]] = None,
+    request_paths: Optional[list[int]] = None,
 ) -> None:
     # parse URL
     parsed = urlparse(urls[0])
@@ -412,8 +428,33 @@ async def main(
                 remote_port=remote_port,
                 local_host=local_host or "::",
             )
-            if addr_local is not None:
-                await client.add_path(addr_local, addr_remote)
+            if addr_local is None:
+                logger.warning(
+                    "--add-path: could not create a local interface on %s for %s:%d",
+                    local_host or "::",
+                    remote_host,
+                    remote_port,
+                )
+                continue
+
+            path_id = await client.add_path(addr_local, addr_remote)
+            if path_id is not None:
+                logger.info(
+                    "--add-path: path %d from local %s:%d to %s:%d",
+                    path_id,
+                    addr_local[0],
+                    addr_local[1],
+                    remote_host,
+                    remote_port,
+                )
+            else:
+                logger.warning(
+                    "--add-path: could not add a path from local %s:%d to %s:%d",
+                    addr_local[0],
+                    addr_local[1],
+                    remote_host,
+                    remote_port,
+                )
 
         if parsed.scheme == "wss":
             ws = await client.websocket(urls[0], subprotocols=["chat", "superchat"])
@@ -429,7 +470,8 @@ async def main(
 
             await ws.close()
         else:
-            # perform request
+            # perform requests, the i-th URL on the i-th path ID (the last one
+            # repeats); without path IDs, requests use the default path
             coros = [
                 perform_http_request(
                     client=client,
@@ -437,8 +479,13 @@ async def main(
                     data=data,
                     include=include,
                     output_dir=output_dir,
+                    path_id=(
+                        request_paths[min(i, len(request_paths) - 1)]
+                        if request_paths
+                        else None
+                    ),
                 )
-                for url in urls
+                for i, url in enumerate(urls)
             ]
             await asyncio.gather(*coros)
 
@@ -460,6 +507,14 @@ if __name__ == "__main__":
         action="append",
         default=[],
         help="add a QUIC path as [LOCAL_HOST:]REMOTE_HOST:REMOTE_PORT",
+    )
+    parser.add_argument(
+        "--request-path",
+        type=int,
+        nargs="+",
+        default=None,
+        help="path ID per URL, in URL order; the last one is used for remaining URLs "
+        "(without this option, requests use the default path) ",
     )
     parser.add_argument(
         "--ca-certs", type=str, help="load CA certificates from the specified file"
@@ -648,5 +703,6 @@ if __name__ == "__main__":
             key_update=args.key_update,
             zero_rtt=args.zero_rtt,
             additional_paths=additional_paths,
+            request_paths=args.request_path,
         )
     )

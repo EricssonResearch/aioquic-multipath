@@ -343,6 +343,7 @@ class QuicConnection:
         self._spin_bit = False
         self._spin_highest_pn = 0
         self._state = QuicConnectionState.FIRSTFLIGHT
+        self._stream_scheduling: dict[int, int] = {} # stream_id: path_id
         self._streams: dict[int, QuicStream] = {}
         self._streams_queue: list[QuicStream] = []
         self._streams_blocked_bidi: list[QuicStream] = []
@@ -442,9 +443,12 @@ class QuicConnection:
     def original_destination_connection_id(self) -> bytes:
         return self._original_destination_connection_id
     
-    def add_unvalidated_path(self, addr_remote: NetworkAddress, addr_local: NetworkAddress) -> bool:
+    def add_unvalidated_path(
+        self, addr_remote: NetworkAddress, addr_local: NetworkAddress
+    ) -> Optional[int]:
         """
-        Activate a stock path for use. Returns True if successful.
+        Activate a stock path for use. Returns the path ID of the activated
+        path, or `None` if no path could be activated.
         Triggers PATHS_BLOCKED frame if no path in stock and peer is limiting or
         PATH_CIDS_BLOCKED if stock path lacks CIDs from peer.
         Requires: multipath negotiated.
@@ -453,14 +457,14 @@ class QuicConnection:
             "only client can add an additional path and handshake must be completed"
         )
         if not self._multipath_negotiated or not self._handshake_confirmed:
-            return False
+            return None
 
         # check PATHS_BLOCKED
         if len(self._network_paths_stock) == 0:
             if self._max_path_id >= self._remote_max_path_id:
                 self._paths_blocked_pending = self._remote_max_path_id
             # else: self-blocked
-            return False
+            return None
 
         # try to activate stock path with CIDs ready
         cids_blocked_path_id = None
@@ -491,7 +495,7 @@ class QuicConnection:
                 # logging
                 self._logger.info(f"Activate path {path_id} with path tuple {addr_local}, {addr_remote}.")
 
-                return True
+                return path_id
 
             elif not stock_path.peer_cid_available and cids_blocked_path_id is None:
                 # candidate to report via PATH_CIDS_BLOCKED:
@@ -506,7 +510,7 @@ class QuicConnection:
                 next_sequence_number = 0
             self._path_cids_blocked_pending[cids_blocked_path_id] = next_sequence_number
 
-        return False
+        return None
 
     def close(
         self,
@@ -1283,6 +1287,23 @@ class QuicConnection:
         stream = self._get_or_create_stream_for_send(stream_id)
         stream.sender.write(data, end_stream=end_stream)
 
+    def set_stream_path(self, stream_id: int, path_id: int) -> bool:
+        """
+        Schedule the frames of a stream on the given path.
+
+        Can be called before or after the stream is created. While the
+        path's 4-tuple is not validated, the stream's frames are held.
+        Returns `False` if no path with this ID has been opened or if the
+        stream is finished.
+
+        :param stream_id: The stream's ID.
+        :param path_id: The path to send the stream's frames on.
+        """
+        if path_id not in self._network_paths or stream_id in self._streams_finished:
+            return False
+        self._stream_scheduling[stream_id] = path_id
+        return True
+
     def stop_stream(self, stream_id: int, error_code: int) -> None:
         """
         Request termination of the receiving part of a stream.
@@ -1582,7 +1603,9 @@ class QuicConnection:
         self._logger.debug("4-tuple %s, %s discovered", remote_addr, local_addr)
         return path_tuple
 
-    def _get_or_create_stream(self, frame_type: int, stream_id: int) -> QuicStream:
+    def _get_or_create_stream(
+        self, frame_type: int, stream_id: int, path_id: Optional[int] = None
+    ) -> QuicStream:
         """
         Get or create a stream in response to a received frame.
         """
@@ -1630,9 +1653,14 @@ class QuicConnection:
                 writable=not stream_is_unidirectional(stream_id),
             )
             self._streams_queue.append(stream)
+
+            # schedule stream on path, unless path is already set
+            self._schedule_new_stream(stream_id, path_id)
         return stream
 
-    def _get_or_create_stream_for_send(self, stream_id: int) -> QuicStream:
+    def _get_or_create_stream_for_send(
+        self, stream_id: int, path_id: Optional[int] = None
+    ) -> QuicStream:
         """
         Get or create a QUIC stream in order to send data to the peer.
 
@@ -1678,7 +1706,61 @@ class QuicConnection:
                 stream.is_blocked = True
                 streams_blocked.append(stream)
                 self._streams_blocked_pending = True
+
+            # schedule stream on path, unless path is already set
+            self._schedule_new_stream(stream_id, path_id)
         return stream
+
+    def _schedule_new_stream(self, stream_id: int, path_id: Optional[int]) -> None:
+        """
+        Store the path of a newly created stream, unless a path is already
+        set. Without a given path, the default path is used. If no path is
+        usable yet, the path is chosen when the stream is sent.
+        """
+        if stream_id in self._stream_scheduling:
+            return
+        if path_id is None:
+            path_id = self._get_default_path_id()
+        if path_id is not None:
+            self._stream_scheduling[stream_id] = path_id
+
+    def _get_default_path_id(self) -> Optional[int]:
+        """
+        Return the path ID for streams without a usable scheduled path.
+
+        This is the lowest active path ID whose 4-tuple is validated. Before
+        the handshake is confirmed, validation is not required, so data on
+        the initial path is not held. Returns `None` if no path qualifies.
+        """
+        for path_id in sorted(self._network_paths):
+            path_tuple = self._network_paths[path_id].active_path_tuple
+            if path_tuple is not None and (
+                path_tuple.is_validated or not self._handshake_confirmed
+            ):
+                return path_id
+        return None
+
+    def _get_stream_path_id(self, stream_id: int) -> Optional[int]:
+        """
+        Return the path ID a stream's frames are sent on, or `None` if the
+        stream's frames are held.
+
+        If the scheduled path is not active (or none is scheduled), the
+        stream is scheduled on the default path. After the handshake is
+        confirmed, frames are held while the path's 4-tuple is not validated.
+        """
+        path_id = self._stream_scheduling.get(stream_id)
+        network_path = (
+            self._network_paths.get(path_id) if path_id is not None else None
+        )
+        if network_path is None or network_path.active_path_tuple is None:
+            path_id = self._get_default_path_id()
+            if path_id is not None:
+                self._stream_scheduling[stream_id] = path_id
+            return path_id
+        if self._handshake_confirmed and not network_path.active_path_tuple.is_validated:
+            return None
+        return path_id
 
     def _handle_session_ticket(self, session_ticket: tls.SessionTicket) -> None:
         if (
@@ -2874,7 +2956,7 @@ class QuicConnection:
         self._assert_stream_can_receive(frame_type, stream_id)
 
         # check flow-control limits
-        stream = self._get_or_create_stream(frame_type, stream_id)
+        stream = self._get_or_create_stream(frame_type, stream_id, path_id=context.path_id)
         if offset + length > stream.max_stream_data_local:
             raise QuicConnectionError(
                 error_code=QuicErrorCode.FLOW_CONTROL_ERROR,
@@ -3904,7 +3986,12 @@ class QuicConnection:
                         self._logger.debug("Stream %d discarded", stream.stream_id)
                         self._streams.pop(stream.stream_id)
                         self._streams_finished.add(stream.stream_id)
+                        self._stream_scheduling.pop(stream.stream_id, None)
                         discarded.add(stream)
+                        continue
+
+                    # if the stream is not scheduled on this path, switch to next stream
+                    if network_path.path_id != self._get_stream_path_id(stream.stream_id):
                         continue
 
                     if stream.receiver.stop_pending:

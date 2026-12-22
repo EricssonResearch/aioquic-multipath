@@ -100,15 +100,20 @@ class QuicConnectionProtocol(asyncio.DatagramProtocol):
         addr_local: Optional[NetworkAddress] = None,
         addr_remote: Optional[NetworkAddress] = None,
         retry_cap: int = 5,
-    ) -> bool:
+    ) -> Optional[int]:
+        """
+        Add a QUIC path on the given 4-tuple. Returns the path ID of the
+        new path, or `None` if no path could be added.
+        """
         # initiate QUIC path creation with retry, e.g., when CID not ready
         if self._quic._multipath_negotiated: 
             for _ in range(retry_cap):
-                if self._quic.add_unvalidated_path(addr_remote, addr_local):
+                path_id = self._quic.add_unvalidated_path(addr_remote, addr_local)
+                if path_id is not None:
                     self.transmit()
-                    return True
+                    return path_id
                 await asyncio.sleep(0.1)
-        return False
+        return None
 
     async def add_interface(
         self,
