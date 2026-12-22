@@ -229,6 +229,13 @@ class QuicLoggerTrace:
             "next_sequence_number": next_sequence_number,
         }
 
+    def encode_path_abandon_frame(self, path_id: int, error_code: int) -> dict:
+        return {
+            "frame_type": "path_abandon",
+            "path_id": path_id,
+            "error_code": error_code,
+        }
+
     def encode_stream_data_blocked_frame(self, limit: int, stream_id: int) -> dict:
         return {
             "frame_type": "stream_data_blocked",

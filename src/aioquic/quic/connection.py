@@ -114,7 +114,7 @@ MAX_PATH_ID_FRAME_CAPACITY = 4 + 1 * UINT_VAR_MAX_SIZE
 PATH_ACK_FRAME_CAPACITY = 64  # FIXME: this is arbitrary!
 PATH_NEW_CONNECTION_ID_FRAME_CAPACITY = 4 + 3 * UINT_VAR_MAX_SIZE + 1 + 20 + 16 # FIXME: adapt when types are standardized / fixed
 PATH_RETIRE_CONNECTION_ID_FRAME_CAPACITY = 4 + 2 * UINT_VAR_MAX_SIZE
-PATH_ABANDON_FRAME_CAPACITY = 4 + 3 * UINT_VAR_MAX_SIZE # + reason length # FIXME: adapt when types are standardized / fixed
+PATH_ABANDON_FRAME_CAPACITY = 4 + 2 * UINT_VAR_MAX_SIZE # FIXME: adapt when types are standardized / fixed
 PATH_AVAILABLE_FRAME_CAPACITY = 4 + 2 * UINT_VAR_MAX_SIZE
 PATH_BACKUP_FRAME_CAPACITY = 4 + 2 * UINT_VAR_MAX_SIZE
 PATHS_BLOCKED_CAPACITY = 4 + UINT_VAR_MAX_SIZE
@@ -425,6 +425,7 @@ class QuicConnection:
             0x31: (self._handle_datagram_frame, EPOCHS("01")),
             0x3e: (self._handle_path_ack_frame, EPOCHS("1")),
             0x3f: (self._handle_path_ack_frame, EPOCHS("1")),
+            0x3e75: (self._handle_path_abandon_frame, EPOCHS("1")),
             0x3e76: (self._handle_path_status_frame, EPOCHS("1")),
             0x3e77: (self._handle_path_status_frame, EPOCHS("1")),
             0x3e78: (self._handle_path_new_connection_id_frame, EPOCHS("1")),
@@ -2828,6 +2829,45 @@ class QuicConnection:
 
             # prepare additional paths for multipath
             self._setup_paths_in_stock()
+
+    def _handle_path_abandon_frame(
+        self, context: QuicReceiveContext, frame_type: int, buf: Buffer
+    ) -> None:
+        """
+        Handle a PATH_ABANDON frame (draft-ietf-quic-multipath-21 section
+        4.2).
+        """
+
+        if not self._multipath_negotiated:
+            raise QuicConnectionError(
+                error_code=QuicErrorCode.FRAME_ENCODING_ERROR,
+                frame_type=frame_type,
+                reason_phrase="multipath frame when multipath not negotiated",
+            )
+
+        path_id = buf.pull_uint_var()
+        error_code = buf.pull_uint_var()
+
+        # log frame
+        if self._quic_logger is not None:
+            context.quic_logger_frames.append(
+                self._quic_logger.encode_path_abandon_frame(
+                    path_id=path_id, error_code=error_code
+                )
+            )
+
+        # an unused path may be abandoned (section 3.4);
+        # but the path ID must not exceed the limit (section 4)
+        if path_id > self._max_path_id:
+            raise QuicConnectionError(
+                error_code=QuicErrorCode.PROTOCOL_VIOLATION,
+                frame_type=frame_type,
+                reason_phrase="invalid path id",
+            )
+
+        self._logger.info(
+            f"Peer sent PATH_ABANDON for path {path_id} with error code {error_code}."
+        )
 
     def _handle_paths_blocked_frame(
         self, context: QuicReceiveContext, frame_type: int, buf: Buffer
