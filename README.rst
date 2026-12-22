@@ -152,6 +152,25 @@ Client:
 
    python3 examples/http3_client.py --insecure --ca-certs tests/pycacert.pem https://localhost:4433/10000000 --quic-log ./logs/client --output-dir ./logs/client --secrets-log ssl.log -v --add-path localhost:4434
 
+Multipath options:
+
+- Server: ``--additional-interface HOST:PORT`` listens on one more address.
+  Repeat it for more addresses.
+- Client: ``--add-path [LOCAL_HOST:]REMOTE_HOST:REMOTE_PORT`` opens one more
+  path to the server. Repeat it for more paths. The client logs the path ID
+  each path gets, for example ``--add-path: path 1 from local ::1:51234 to localhost:4434``.
+- Client: ``--request-path PATH_ID [PATH_ID ...]`` sends each request on a
+  path. Give one path ID per URL, in URL order. The last ID is used for the
+  remaining URLs. Without the option, requests use the default path: the
+  lowest validated path, which is path 0 (the initial path) as long as it is
+  active. The server answers on the path the request arrived on.
+
+Two parallel downloads, the first on path 0 and the second on path 1:
+
+.. code-block:: console
+
+   python3 examples/http3_client.py --insecure --ca-certs tests/pycacert.pem https://localhost:4433/10000000 https://localhost:4433/10000000 --request-path 0 1 --quic-log ./logs/client --output-dir ./logs/client --secrets-log ssl.log -v --add-path localhost:4434
+
 License
 -------
 
