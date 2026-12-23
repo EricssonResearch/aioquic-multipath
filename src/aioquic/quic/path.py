@@ -72,6 +72,10 @@ class QuicNetworkPath:
         self.peer_retire_prior_to = 0
         self.loss = loss
         self.loss_at: Optional[float] = None
+        self.is_abandoned: bool = False
+        self.abandon_sent: bool = False
+        self.abandon_received: bool = False
+        self.abandon_deadline: Optional[float] = None  # when to delete the path state
         self.spaces: dict[tls.Epoch, QuicPacketSpace] = {}
 
         # PATH_STATUS_AVAILABLE / PATH_STATUS_BACKUP (draft section 3.3/4.3)

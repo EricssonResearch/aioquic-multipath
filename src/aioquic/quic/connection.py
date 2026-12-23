@@ -378,7 +378,8 @@ class QuicConnection:
         self._probe_pending = False
         self._streams_blocked_pending = False
         self._max_path_id_pending: dict[int, int] = {} # max_path_id: tx_path_id
-        self._path_abandon: dict[int, int] = {} # path_id: tx_path_id
+        self._path_abandon_pending: dict[int, int] = {} # path_id: error_code
+        self._abandoned_path_ids: set[int] = set() # path IDs that must never be reused
         self._set_paths_to_available: dict[int, int] = {} # path_id: tx_path_id
         self._set_paths_to_standby: dict[int, int] = {} # path_id: tx_path_id
 
@@ -461,7 +462,7 @@ class QuicConnection:
             return None
 
         # check PATHS_BLOCKED
-        if len(self._network_paths_stock) == 0:
+        if not any(not path.is_abandoned for path in self._network_paths_stock.values()):
             if self._max_path_id >= self._remote_max_path_id:
                 self._paths_blocked_pending = self._remote_max_path_id
             # else: self-blocked
@@ -470,6 +471,8 @@ class QuicConnection:
         # try to activate stock path with CIDs ready
         cids_blocked_path_id = None
         for path_id, stock_path in list(self._network_paths_stock.items()):
+            if stock_path.is_abandoned:
+                continue
             if stock_path.peer_cid_available and stock_path.host_cids:
                 # assign 4-tuple
                 path_tuple = PathTuple(
@@ -598,6 +601,9 @@ class QuicConnection:
         
         # iterate over network paths and 4-tuples
         for path_id, network_path in self._network_paths.items():
+            # an abandoned path cannot be used to transmit anything
+            if network_path.is_abandoned:
+                continue
             for path_tuple in network_path.path_tuples:
                 is_active_path_tuple = path_tuple == network_path.active_path_tuple
 
@@ -759,6 +765,14 @@ class QuicConnection:
                     if space.ack_at is not None and space.ack_at < timer_at:
                         timer_at = space.ack_at
 
+                # an abandoned path has no PTO and no pacing, only the time
+                # threshold loss detection
+                if network_path.is_abandoned:
+                    network_path.loss_at = network_path.loss.get_loss_time()
+                    if network_path.loss_at is not None and network_path.loss_at < timer_at:
+                        timer_at = network_path.loss_at
+                    continue
+
                 # loss detection timer
                 network_path.loss_at = network_path.loss.get_loss_detection_time()
                 if network_path.loss_at is not None and network_path.loss_at < timer_at:
@@ -767,6 +781,11 @@ class QuicConnection:
                 # pacing timer
                 if network_path.pacing_at is not None and network_path.pacing_at < timer_at:
                     timer_at = network_path.pacing_at
+
+            # timer to delete the state of abandoned paths
+            for network_path in self._abandoning_paths():
+                if network_path.abandon_deadline < timer_at:
+                    timer_at = network_path.abandon_deadline
 
         return timer_at
 
@@ -792,11 +811,24 @@ class QuicConnection:
         # loss detection timeout
         for network_path in self._network_paths.values():
             if network_path.loss_at is not None and now >= network_path.loss_at:
+                if network_path.is_abandoned:
+                    # only the time threshold, no PTO and no probe
+                    self._logger.debug(
+                        "Time threshold loss detection triggered for abandoned path %d",
+                        network_path.path_id,
+                    )
+                    network_path.loss.on_loss_timeout(now=now)
+                    continue
                 self._logger.debug(
                     "Loss detection triggered for path %d",
                     network_path.path_id,
                 )
                 network_path.loss.on_loss_detection_timeout(now=now)
+
+        # delete the state of abandoned paths whose timer expired
+        for network_path in self._abandoning_paths():
+            if now >= network_path.abandon_deadline:
+                self._delete_abandoned_path(network_path, now)
 
     def next_event(self) -> Optional[events.QuicEvent]:
         """
@@ -908,9 +940,10 @@ class QuicConnection:
                 header.destination_cid, remote_addr, local_addr
             )
 
-            if (
-                self._is_client or header.packet_type == QuicPacketType.HANDSHAKE
-            ) and destination_cid_seq is None:
+            if network_path is None or (
+                (self._is_client or header.packet_type == QuicPacketType.HANDSHAKE)
+                and destination_cid_seq is None
+            ):
                 if self._quic_logger is not None:
                     self._quic_logger.log_event(
                         category="transport",
@@ -1184,6 +1217,42 @@ class QuicConnection:
         """
         assert self._handshake_complete, "cannot change key before handshake completes"
         self._cryptos[tls.Epoch.ONE_RTT].update_key()
+
+    def abandon_path(
+        self,
+        path_id: int,
+        error_code: int = QuicErrorCode.APPLICATION_ABANDON_PATH,
+    ) -> bool:
+        """
+        Abandon a path.
+
+        A PATH_ABANDON frame is sent on another active path if there is one,
+        otherwise on the path itself. Once it is sent, the path cannot be
+        used to transmit anything anymore.
+
+        Returns `False` if multipath is not negotiated, if the path does not
+        exist or is already abandoned, or if the path is not active and there
+        is no other active path to send the frame on.
+
+        .. aioquic_transmit::
+
+        :param path_id: The ID of the path to abandon.
+        :param error_code: The reason, sent in the PATH_ABANDON frame.
+        """
+        network_path = self._network_paths.get(path_id) or self._network_paths_stock.get(
+            path_id
+        )
+        if (
+            not self._multipath_negotiated
+            or network_path is None
+            or network_path.is_abandoned
+            or path_id in self._path_abandon_pending
+        ):
+            return False
+        if path_id not in self._network_paths and not self._has_other_active_path(path_id):
+            return False
+        self._path_abandon_pending[path_id] = error_code
+        return True
 
     def raise_max_path_id(self, max_path_id: int) -> bool:
         """
@@ -1523,6 +1592,8 @@ class QuicConnection:
                 if destination_cid == connection_id.cid:
                     return (np, connection_id.sequence_number)
         for stock_path in self._network_paths_stock.values():
+            if stock_path.is_abandoned:
+                continue
             for connection_id in stock_path.host_cids:
                 if destination_cid == connection_id.cid:
                     # assign 4-tuple
@@ -1731,9 +1802,12 @@ class QuicConnection:
 
         This is the lowest active path ID whose 4-tuple is validated. Before
         the handshake is confirmed, validation is not required, so data on
-        the initial path is not held. Returns `None` if no path qualifies.
+        the initial path is not held. Abandoned paths are skipped. Returns
+        `None` if no path qualifies.
         """
         for path_id in sorted(self._network_paths):
+            if self._network_paths[path_id].is_abandoned:
+                continue
             path_tuple = self._network_paths[path_id].active_path_tuple
             if path_tuple is not None and (
                 path_tuple.is_validated or not self._handshake_confirmed
@@ -1746,15 +1820,20 @@ class QuicConnection:
         Return the path ID a stream's frames are sent on, or `None` if the
         stream's frames are held.
 
-        If the scheduled path is not active (or none is scheduled), the
-        stream is scheduled on the default path. After the handshake is
-        confirmed, frames are held while the path's 4-tuple is not validated.
+        If the scheduled path is not active or is abandoned (or none is
+        scheduled), the stream is scheduled on the default path. After the
+        handshake is confirmed, frames are held while the path's 4-tuple is
+        not validated.
         """
         path_id = self._stream_scheduling.get(stream_id)
         network_path = (
             self._network_paths.get(path_id) if path_id is not None else None
         )
-        if network_path is None or network_path.active_path_tuple is None:
+        if (
+            network_path is None
+            or network_path.active_path_tuple is None
+            or network_path.is_abandoned
+        ):
             path_id = self._get_default_path_id()
             if path_id is not None:
                 self._stream_scheduling[stream_id] = path_id
@@ -2317,6 +2396,11 @@ class QuicConnection:
                 reason_phrase="invalid path id",
             )
 
+        # abandoning is finished and no state is left: silently drop
+        # (draft-ietf-quic-multipath section 4)
+        if self._is_path_finished(path_id):
+            return
+
         if path_id in self._network_paths:
             record_path_id = self._network_paths[path_id].handle_new_connection_id_frame(
                 sequence_number, retire_prior_to, connection_id, stateless_reset_token
@@ -2792,8 +2876,9 @@ class QuicConnection:
                 )
                 break
 
-        # issue a new connection ID
-        self._replenish_connection_ids(path_id)
+        # issue a new connection ID, but not for an abandoned path (section 4.5)
+        if not network_path.is_abandoned:
+            self._replenish_connection_ids(path_id)
 
     def _handle_max_path_id_frame(
         self, context: QuicReceiveContext, frame_type: int, buf: Buffer
@@ -2837,7 +2922,6 @@ class QuicConnection:
         Handle a PATH_ABANDON frame (draft-ietf-quic-multipath-21 section
         4.2).
         """
-
         if not self._multipath_negotiated:
             raise QuicConnectionError(
                 error_code=QuicErrorCode.FRAME_ENCODING_ERROR,
@@ -2865,8 +2949,48 @@ class QuicConnection:
                 reason_phrase="invalid path id",
             )
 
+        network_path = self._network_paths.get(path_id) or self._network_paths_stock.get(
+            path_id
+        )
+
+        # abandoning is finished and no state is left: silently drop (section 4)
+        if self._is_path_finished(path_id):
+            return
+
+        # only the first PATH_ABANDON for a path is handled
+        if network_path is not None and network_path.abandon_received:
+            return
+
+        # PATH_ABANDON for the only active path: close the connection
+        if path_id in self._network_paths and not self._has_other_active_path(path_id):
+            self._logger.info(
+                f"Peer sent PATH_ABANDON for the only active path {path_id}, closing."
+            )
+            self.close(
+                error_code=QuicErrorCode.NO_ERROR,
+                frame_type=frame_type,
+                reason_phrase="PATH_ABANDON received for the only active path",
+            )
+            return
+
+        # the peer's connection IDs for the path are retired, so the path
+        # cannot be used to transmit anything anymore
+        self._mark_path_abandoned(path_id, context.time, received=True)
+
+        # reply with PATH_ABANDON, if not done already
+        if (
+            network_path is None or not network_path.abandon_sent
+        ) and path_id not in self._path_abandon_pending:
+            self._path_abandon_pending[path_id] = error_code
+
+        # acknowledge received packets promptly, on another path
+        if network_path is not None:
+            space = network_path.spaces.get(tls.Epoch.ONE_RTT)
+            if space is not None and len(space.ack_queue) > 0:
+                space.ack_at = context.time
+
         self._logger.info(
-            f"Peer sent PATH_ABANDON for path {path_id} with error code {error_code}."
+            f"Peer abandoned path {path_id} with error code {error_code}."
         )
 
     def _handle_paths_blocked_frame(
@@ -3117,6 +3241,19 @@ class QuicConnection:
         """
         if delivery != QuicDeliveryState.ACKED and self._max_path_id_sent == max_path_id:
             self._max_path_id_sent = None
+
+    def _on_path_abandon_delivery(
+        self, delivery: QuicDeliveryState, path_id: int, error_code: int
+    ) -> None:
+        """
+        Callback when a PATH_ABANDON frame is acknowledged or lost.
+        """
+        # repeat a lost frame, but only while the path state exists; it is
+        # sent on another path than the abandoned one
+        if delivery != QuicDeliveryState.ACKED and (
+            path_id in self._network_paths or path_id in self._network_paths_stock
+        ):
+            self._path_abandon_pending[path_id] = error_code
 
     def _on_paths_blocked_delivery(
         self, delivery: QuicDeliveryState, max_path_id: int
@@ -3749,10 +3886,104 @@ class QuicConnection:
         self._logger.debug("%s -> %s", self._state, state)
         self._state = state
 
+    def _has_other_active_path(self, path_id: int) -> bool:
+        """
+        Return whether a path other than the given one is active, i.e., it
+        is validated and not abandoned.
+        """
+        return any(
+            other_id != path_id
+            and not other.is_abandoned
+            and other.active_path_tuple is not None
+            and other.active_path_tuple.is_validated
+            for other_id, other in self._network_paths.items()
+        )
+
+    def _mark_path_abandoned(
+        self, path_id: int, now: float, sent: bool = False, received: bool = False
+    ) -> None:
+        """
+        Flag a path as abandoned and remember its ID, so it is never reused.
+        The path can no longer be used to transmit anything.
+
+        The path state is deleted 3 PTO after the first of the two events:
+        the timer starts when our PATH_ABANDON is sent (if not running yet)
+        and is restarted at the first reception of the peer's PATH_ABANDON.
+
+        :param now: The current time.
+        :param sent: Our PATH_ABANDON frame for the path was sent.
+        :param received: The peer's PATH_ABANDON frame for the path was received.
+        """
+        network_path = self._network_paths.get(path_id) or self._network_paths_stock.get(
+            path_id
+        )
+        if network_path is not None:
+            network_path.is_abandoned = True
+            if received or network_path.abandon_deadline is None:
+                network_path.abandon_deadline = (
+                    now + 3 * network_path.loss.get_probe_timeout()
+                )
+            network_path.abandon_sent = network_path.abandon_sent or sent
+            network_path.abandon_received = network_path.abandon_received or received
+        self._abandoned_path_ids.add(path_id)
+
+    def _is_path_finished(self, path_id: int) -> bool:
+        """
+        Return whether a path was abandoned and its state is deleted.
+        """
+        return (
+            path_id in self._abandoned_path_ids
+            and path_id not in self._network_paths
+            and path_id not in self._network_paths_stock
+        )
+
+    def _abandoning_paths(self) -> list[QuicNetworkPath]:
+        """
+        Return the paths whose state is deleted when their abandon timer expires.
+        """
+        return [
+            network_path
+            for network_path in (
+                *self._network_paths.values(),
+                *self._network_paths_stock.values(),
+            )
+            if network_path.abandon_deadline is not None
+        ]
+
+    def _delete_abandoned_path(self, network_path: QuicNetworkPath, now: float) -> None:
+        """
+        Delete all state of an abandoned path. Its path ID stays in
+        `_abandoned_path_ids`, so it is never reused.
+        """
+        path_id = network_path.path_id
+        self._logger.info("Delete state of abandoned path %d", path_id)
+
+        # unacknowledged packets are considered lost
+        network_path.loss.declare_all_lost(now=now)
+
+        # stop repeating PATH_ABANDON
+        self._path_abandon_pending.pop(path_id, None)
+
+        # forget the connection IDs of the path
+        for connection_id in network_path.host_cids:
+            self._path_ids.pop(connection_id.cid, None)
+        if network_path.peer_cid is not None:
+            self._path_ids.pop(network_path.peer_cid.cid, None)
+        for connection_id in network_path.peer_cid_available:
+            self._path_ids.pop(connection_id.cid, None)
+
+        # remove the path
+        self._network_paths.pop(path_id, None)
+        self._network_paths_stock.pop(path_id, None)
+
     def _setup_paths_in_stock(self):
         max_path_id = min(self._max_path_id, self._remote_max_path_id)
         for path_id in range(max_path_id+1):
-            if path_id not in self._network_paths and path_id not in self._network_paths_stock:
+            if (
+                path_id not in self._network_paths
+                and path_id not in self._network_paths_stock
+                and path_id not in self._abandoned_path_ids
+            ):
                 self._create_network_path(
                     path_id=path_id, host_cid=None, peer_cid=None, path_tuple=None, stock=True
                 )
@@ -3892,6 +4123,24 @@ class QuicConnection:
                     else:
                         self._write_ack_frame(builder=builder, space=space, now=now)
 
+                # ACK for packets received on abandoned paths, sent on this path
+                if self._multipath_negotiated:
+                    for abandoned_path in self._network_paths.values():
+                        abandoned_space = abandoned_path.spaces.get(tls.Epoch.ONE_RTT)
+                        if (
+                            abandoned_path.is_abandoned
+                            and abandoned_space is not None
+                            and abandoned_space.ack_at is not None
+                            and abandoned_space.ack_at <= now
+                            and len(abandoned_space.ack_queue) > 0
+                        ):
+                            self._write_path_ack_frame(
+                                builder=builder,
+                                space=abandoned_space,
+                                now=now,
+                                ack_path_id=abandoned_path.path_id,
+                            )
+
                 # HANDSHAKE_DONE
                 if self._handshake_done_pending:
                     self._write_handshake_done_frame(builder=builder)
@@ -3913,6 +4162,8 @@ class QuicConnection:
                 # NEW_CONNECTION_ID active path
                 if network_path.active_path_tuple.is_validated:
                     for np in self._network_paths.values():
+                        if np.is_abandoned:
+                            continue
                         for connection_id in np.host_cids:
                             if not connection_id.was_sent:
                                 if self._multipath_negotiated:
@@ -3929,6 +4180,8 @@ class QuicConnection:
                 # NEW_CONNECTION_ID paths in stock
                 if network_path.active_path_tuple.is_validated:
                     for np in self._network_paths_stock.values():
+                        if np.is_abandoned:
+                            continue
                         for connection_id in np.host_cids:
                             if not connection_id.was_sent:
                                 assert self._multipath_negotiated, "network paths in stock can only be used with multipath"
@@ -3984,6 +4237,28 @@ class QuicConnection:
                 if self._multipath_negotiated:
                     self._write_paths_blocked_frame(builder=builder)
                     self._write_path_cids_blocked_frame(builder=builder)
+
+                # PATH_ABANDON, on another path if one is active (recommended),
+                # otherwise on the path to abandon itself
+                if self._multipath_negotiated:
+                    for abandon_path_id, error_code in list(
+                        self._path_abandon_pending.items()
+                    ):
+                        if (
+                            abandon_path_id == network_path.path_id
+                            and self._has_other_active_path(abandon_path_id)
+                        ):
+                            continue
+                        self._write_path_abandon_frame(
+                            builder=builder,
+                            path_id=abandon_path_id,
+                            error_code=error_code,
+                        )
+                        del self._path_abandon_pending[abandon_path_id]
+                        self._mark_path_abandoned(abandon_path_id, now, sent=True)
+                        if abandon_path_id == network_path.path_id:
+                            # nothing else is sent on the abandoned path
+                            return
 
             # stream-level limits
             for stream in self._streams.values():
@@ -4587,6 +4862,26 @@ class QuicConnection:
         if self._quic_logger is not None:
             builder.quic_logger_frames.append(
                 self._quic_logger.encode_retire_connection_id_frame(sequence_number)
+            )
+
+    def _write_path_abandon_frame(
+        self, builder: QuicPacketBuilder, path_id: int, error_code: int
+    ) -> None:
+        buf = builder.start_frame(
+            QuicFrameType.PATH_ABANDON,
+            capacity=PATH_ABANDON_FRAME_CAPACITY,
+            handler=self._on_path_abandon_delivery,
+            handler_args=(path_id, error_code),
+        )
+        buf.push_uint_var(path_id)
+        buf.push_uint_var(error_code)
+
+        # log frame
+        if self._quic_logger is not None:
+            builder.quic_logger_frames.append(
+                self._quic_logger.encode_path_abandon_frame(
+                    path_id=path_id, error_code=error_code
+                )
             )
 
     def _write_path_retire_connection_id_frame(

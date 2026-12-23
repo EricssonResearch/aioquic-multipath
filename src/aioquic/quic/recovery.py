@@ -164,6 +164,15 @@ class QuicPacketRecovery:
 
         return None
 
+    def get_loss_time(self) -> Optional[float]:
+        """
+        Return the time at which a packet is declared lost by the time
+        threshold, or `None`. Unlike `get_loss_detection_time()`, this
+        does not include the PTO.
+        """
+        loss_space = self._get_loss_space()
+        return loss_space.loss_time if loss_space is not None else None
+
     def get_probe_timeout(self) -> float:
         if not self._rtt_initialized:
             return 2 * self._rtt_initial
@@ -266,6 +275,15 @@ class QuicPacketRecovery:
             self._pto_count += 1
             self.reschedule_data(now=now)
 
+    def on_loss_timeout(self, *, now: float) -> None:
+        """
+        Declare packets lost whose time threshold has elapsed. Unlike
+        `on_loss_detection_timeout()`, this never triggers a PTO or a probe.
+        """
+        loss_space = self._get_loss_space()
+        if loss_space is not None:
+            self._detect_loss(now=now, space=loss_space)
+
     def on_packet_sent(self, *, packet: QuicSentPacket, space: QuicPacketSpace) -> None:
         space.sent_packets[packet.packet_number] = packet
 
@@ -299,6 +317,20 @@ class QuicPacketRecovery:
 
         # ensure an ACK-elliciting packet is sent
         self._send_probe()
+
+    def declare_all_lost(self, *, now: float) -> None:
+        """
+        Declare all outstanding packets lost, e.g., when the state of an
+        abandoned path is deleted. The delivery callbacks are triggered, so
+        the data can be retransmitted.
+        """
+        for space in self.spaces:
+            if space.sent_packets:
+                self._on_packets_lost(
+                    now=now,
+                    packets=tuple(space.sent_packets.values()),
+                    space=space,
+                )
 
     def _detect_loss(self, *, now: float, space: QuicPacketSpace) -> None:
         """

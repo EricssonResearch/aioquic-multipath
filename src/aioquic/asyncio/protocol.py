@@ -115,6 +115,20 @@ class QuicConnectionProtocol(asyncio.DatagramProtocol):
                 await asyncio.sleep(0.1)
         return None
 
+    def abandon_path(
+        self,
+        path_id: int,
+        error_code: int = QuicErrorCode.APPLICATION_ABANDON_PATH,
+    ) -> bool:
+        """
+        Abandon a QUIC path and send the PATH_ABANDON frame. Returns `False`
+        if the path could not be abandoned, see `QuicConnection.abandon_path()`.
+        """
+        abandoned = self._quic.abandon_path(path_id, error_code)
+        if abandoned:
+            self.transmit()
+        return abandoned
+
     async def add_interface(
         self,
         remote_host: str,
