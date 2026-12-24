@@ -164,14 +164,18 @@ class QuicConnectionProtocol(asyncio.DatagramProtocol):
             self._logger.warning("Failed to create interface: %s", e)
             return None, None
 
-    def change_connection_id(self) -> None:
+    def change_connection_id(self, path_id: Optional[int] = None) -> bool:
         """
-        Change the connection ID used to communicate with the peer.
+        Change the connection ID of a path used to communicate with the peer
+        (the default path if no ID is given).
 
-        The previous connection ID will be retired.
+        The previous connection ID will be retired. Returns `False` if the
+        path does not exist or is abandoned.
         """
-        self._quic._network_paths[0].change_connection_id()
-        self.transmit()
+        changed = self._quic.change_connection_id(path_id)
+        if changed:
+            self.transmit()
+        return changed
 
     def close(
         self,

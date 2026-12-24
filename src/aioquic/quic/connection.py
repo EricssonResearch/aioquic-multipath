@@ -516,6 +516,27 @@ class QuicConnection:
 
         return None
 
+    def change_connection_id(self, path_id: Optional[int] = None) -> bool:
+        """
+        Switch to the next available connection ID of the peer on a path and
+        retire the previous one.
+
+        Returns `True` but nothing happens if the peer has not issued a spare 
+        connection ID for the path. Returns `False` if the path does not exist 
+        or is abandoned.
+
+        .. aioquic_transmit::
+
+        :param path_id: The ID of the path, or `None` for the default path.
+        """
+        if path_id is None:
+            path_id = self._get_default_path_id()
+        network_path = self._network_paths.get(path_id) if path_id is not None else None
+        if network_path is None or network_path.is_abandoned:
+            return False
+        network_path.change_connection_id()
+        return True
+
     def close(
         self,
         error_code: int = QuicErrorCode.NO_ERROR,
@@ -1620,7 +1641,12 @@ class QuicConnection:
 
                     return (stock_path, connection_id.sequence_number)
         
-        if not self._is_client and len(self._network_paths) == 0:
+        # server creating its first network path (path 0)
+        if (
+            not self._is_client
+            and len(self._network_paths) == 0
+            and 0 not in self._abandoned_path_ids
+        ):
             host_cid=QuicConnectionId(
                 cid=self.original_host_connection_id,
                 sequence_number=0,
