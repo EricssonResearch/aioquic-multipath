@@ -620,10 +620,23 @@ class QuicConnection:
         if self._state in END_STATES:
             return []
         
+        # without any path nothing can be sent, so close right away
+        if self._close_pending and not self._network_paths:
+            self._close_pending = False
+            self._close_begin(is_initiator=True, now=now)
+            return []
+
+        # an abandoned path cannot be used to transmit anything, except for the
+        # CONNECTION_CLOSE when no other path is left
+        close_on_abandoned = self._close_pending and all(
+            path.is_abandoned for path in self._network_paths.values()
+        )
+
         # iterate over network paths and 4-tuples
         for path_id, network_path in self._network_paths.items():
-            # an abandoned path cannot be used to transmit anything
-            if network_path.is_abandoned:
+            if network_path.is_abandoned and not (
+                close_on_abandoned and self._close_pending
+            ):
                 continue
             for path_tuple in network_path.path_tuples:
                 is_active_path_tuple = path_tuple == network_path.active_path_tuple
@@ -774,6 +787,20 @@ class QuicConnection:
         else:
             return self._local_next_stream_id_bidi
 
+    def get_peer_address(self, path_id: Optional[int] = None) -> Optional[NetworkAddress]:
+        """
+        Return the address of the peer on a path, or `None` if the path is
+        not active. Without a path ID, the default path is used.
+
+        :param path_id: The ID of the path, or `None` for the default path.
+        """
+        if path_id is None:
+            path_id = self._get_default_path_id()
+        network_path = self._network_paths.get(path_id) if path_id is not None else None
+        if network_path is None or network_path.active_path_tuple is None:
+            return None
+        return network_path.active_path_tuple.remote_addr
+
     def get_timer(self) -> Optional[float]:
         """
         Return the time at which the timer should fire or None if no timer is needed.
@@ -781,10 +808,14 @@ class QuicConnection:
         timer_at = self._close_at
         if self._state not in END_STATES:
             for network_path in self._network_paths.values():
-                # ack timer
-                for space in network_path.spaces.values():
-                    if space.ack_at is not None and space.ack_at < timer_at:
-                        timer_at = space.ack_at
+                # ack timer; the ACK of an abandoned path is sent on another
+                # path, so it is only due if there is one
+                if not network_path.is_abandoned or self._has_other_active_path(
+                    network_path.path_id
+                ):
+                    for space in network_path.spaces.values():
+                        if space.ack_at is not None and space.ack_at < timer_at:
+                            timer_at = space.ack_at
 
                 # an abandoned path has no PTO and no pacing, only the time
                 # threshold loss detection
@@ -1322,7 +1353,7 @@ class QuicConnection:
         network_path = self._network_paths.get(path_id) or self._network_paths_stock.get(
             path_id
         )
-        if network_path is None:
+        if network_path is None or network_path.is_abandoned:
             return False
         network_path.local_status_available = available
         network_path.local_status_sent = False
@@ -1502,7 +1533,7 @@ class QuicConnection:
         probe_timeouts = []
         for network_path in self._network_paths.values():
             probe_timeouts.append(network_path.loss.get_probe_timeout())
-        self._close_at = now + 3 * max(probe_timeouts)
+        self._close_at = now + 3 * max(probe_timeouts, default=0.0)
         if is_initiator:
             self._set_state(QuicConnectionState.CLOSING)
         else:
@@ -3301,6 +3332,7 @@ class QuicConnection:
         if (
             delivery != QuicDeliveryState.ACKED
             and path_id not in self._path_cids_blocked_pending
+            and path_id not in self._abandoned_path_ids
         ):
             self._path_cids_blocked_pending[path_id] = next_sequence_number
 
@@ -3952,6 +3984,7 @@ class QuicConnection:
             network_path.abandon_sent = network_path.abandon_sent or sent
             network_path.abandon_received = network_path.abandon_received or received
         self._abandoned_path_ids.add(path_id)
+        self._path_cids_blocked_pending.pop(path_id, None)
 
     def _is_path_finished(self, path_id: int) -> bool:
         """
@@ -3993,6 +4026,10 @@ class QuicConnection:
         # forget the connection IDs of the path
         for connection_id in network_path.host_cids:
             self._path_ids.pop(connection_id.cid, None)
+            if connection_id.was_sent:
+                self._events.append(
+                    events.ConnectionIdRetired(connection_id=connection_id.cid)
+                )
         if network_path.peer_cid is not None:
             self._path_ids.pop(network_path.peer_cid.cid, None)
         for connection_id in network_path.peer_cid_available:

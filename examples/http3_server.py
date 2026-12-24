@@ -356,9 +356,8 @@ class HttpServerProtocol(QuicConnectionProtocol):
             path = path_bytes.decode()
             self._quic._logger.info("HTTP request %s %s", method, path)
 
-            # FIXME: add a public API to retrieve peer address
-            client_addr = self._http._quic._network_paths[0].path_tuples[0].remote_addr # FIXME: solve temporary hack
-            client = (client_addr[0], client_addr[1])
+            client_addr = self._http._quic.get_peer_address()
+            client = (client_addr[0], client_addr[1]) if client_addr is not None else None
 
             handler: Handler
             scope: dict
